@@ -141,6 +141,9 @@ DL_MOD("hello", "0.1.0", "Hello",
   | `EV_MIDI` | `int f(uint32_t packet)` | USB MIDI coming in | UI |
   | `EV_AUDIO_OUT` | see CORE-EVENTS.md | each block of the master output | audio |
 
+  For sound (the master, a track, a send effect), `dl/audio.h` has typed hooks and `dl/dsp.h` filters, delays and
+  float maths: [AUDIO-SDK.md](AUDIO-SDK.md).
+
 - **Taking an event.** Many handlers return `int`. Return 0 to let the M8 carry on as it would. Return nonzero to
   *take* the event: the firmware doesn't do what it was about to (a key the screen doesn't see, a note that isn't
   played, a play that doesn't start). Take only what you mean to.
@@ -290,6 +293,8 @@ their offset in the image). Your own page is usually quicker: draw the numbers y
 **Without an M8:** `python -m dirtyloader.sim build/mods/m8-headless/<id>.m8x --page <id> --keys UP,DOWN --png
 shot.png` runs the mod on the computer (Unicorn, with core's API faked), prints its screen and names the offset of a
 fault. It needs `pip install unicorn` and no Dirtywave file; [SIM.md](SIM.md) says what it fakes and what it can't.
+For a mod that changes the sound, `--audio in.wav --out out.wav` runs its audio handlers on a file
+([AUDIO-SDK.md](AUDIO-SDK.md)).
 
 **Tests:** `python -m unittest discover -s tests -p "test_*.py"` (no firmware or compiler needed), and
 `node tests/test_shop.mjs` for the shop. Both run in CI.
