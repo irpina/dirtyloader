@@ -20,7 +20,8 @@ python -m dirtyloader.unit status                             # loaded? hooks? a
 computer first, without an M8 ([docs/SIM.md](docs/SIM.md)). `python -m dirtyloader.cc info <file.m8x>` checks a
 file as core will. `python -m dirtyloader.m8screen shot.png`
 screenshots the M8 (`--keys` presses keys first). Events and prototypes: [docs/CORE-EVENTS.md](docs/CORE-EVENTS.md);
-the API: `dirtyloader/sdk/include/dl/core.h`.
+the API: `dirtyloader/sdk/include/dl/core.h`. A mod that changes the sound: [docs/AUDIO-SDK.md](docs/AUDIO-SDK.md)
+(`dl/audio.h`, `dl/dsp.h`, and `python -m dirtyloader.sim <moddir> --audio in.wav --out out.wav`).
 
 ## If you are changing dirtyloader itself
 

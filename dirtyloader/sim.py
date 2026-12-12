@@ -24,6 +24,12 @@ fw_set_view; fw_millis, which only moves when the harness moves it; the DWT cycl
 the mixer, the players) is zeroed memory at the fw.h addresses: put what a test needs there with write().
 docs/SIM.md has more.
 
+Audio (docs/AUDIO-SDK.md): render() runs one block through the six audio stages in the firmware's order, process()
+a whole signal (dirtyloader.audio reads and writes WAVs and makes test signals), measure() and cost() count the
+instructions the handlers run. The firmware's own sound isn't emulated: the tracks carry what a test gives them.
+
+    python -m dirtyloader.sim examples/master-filter --set FILTER=1 --audio sweep:20:20000 --out filtered.wav
+
 Unicorn's Cortex-M7 has single-precision floating point only: a double-precision instruction stops the handler
 with a fault that says so. Code built with -mfpu=fpv5-d16 uses those only where the C uses double.
 """
@@ -68,14 +74,16 @@ class SimFault(SimError):
 # ---- the targets ------------------------------------------------------------------------------------------------
 # core_ram: the bindings' loader.ram; area: core 0.7's mods area in ITCM, AREA_START = core_ram + sizeof(struct
 # core_ram) rounded to 8 (measured by compiling core03.c for each firmware), AREA_END = loader.ram_end - 1.5 KB of
-# scratch. screen: the display in pixels; text is the firmware's 40 x 24 grid.
+# scratch. screen: the display in pixels; text is the firmware's 40 x 24 grid. clock, bpm: FW_CLOCK_OBJ and fw_bpm
+# (fw.h gives them as offsets into the audio engine).
 TARGETS = {
     "m8-headless": {"fw": 0x00060604, "header": "m8-headless/fw.h", "core_ram": 0x29B40,
-                    "area": (0x2ACC0, 0x2F980), "screen": (320, 240)},
+                    "area": (0x2ACC0, 0x2F980), "screen": (320, 240), "clock": 0x2000C210, "bpm": 0x2000C240},
     "m8-model02": {"fw": 0x02060602, "header": "m8-model02/fw.h", "core_ram": 0x2B8D0,
-                   "area": (0x2CA68, 0x2F980), "screen": (480, 320)},
+                   "area": (0x2CA68, 0x2F980), "screen": (480, 320), "clock": 0x2000D218, "bpm": 0x2000D248},
     "m8-model02-664": {"fw": 0x02060604, "header": "m8-model02-6.6.4A/fw.h", "core_ram": 0x2BFB0,
-                       "area": (0x2D148, 0x2F980), "screen": (480, 320)},
+                       "area": (0x2D148, 0x2F980), "screen": (480, 320), "clock": 0x2000CB38,
+                       "bpm": 0x2000CB68},
 }
 TARGET_OF_FW = {t["fw"]: name for name, t in TARGETS.items()}
 
@@ -99,7 +107,10 @@ OCRAM = (0x20200000, 0x20280000)
 FLASH = (0x60000000, 0x61000000)
 PERIPH = [(0x40000000, 0x40400000), (0x42000000, 0x42010000), (0xE0000000, 0xE0100000)]
 STACK_TOP = 0x20050000                               # the firmware's stack (fw.h: it grows down from here)
-SCRATCH = (0x20200000, 0x20210000)                   # the harness's own buffers: paths, audio blocks
+SCRATCH = (0x20200000, 0x20210000)                   # the harness's own buffers: paths, strings
+AUDIO_BUFS = 0x20210000                              # the audio graph's blocks: 12 pairs of 64 floats
+FX_STAGES = {"mfx": 0, "delay": 1, "reverb": 2}      # FW_FX_*
+CPU_HZ = 756_000_000                                 # the Teensy's clock as PERF MON measured it on both models
 FAKE_CORE = 0x607F0000                               # struct dl_core (dl_core() wants it in core's flash)
 FAKE_STUBS = 0x607F1000                              # one 4-byte slot per API function
 FAKE_DATA = 0x607F2000                               # the crash record and the song path
@@ -173,6 +184,47 @@ def keys_of(spec: Union[str, int]) -> int:
     return action
 
 
+_FRAMES = re.compile(r"^\s*#define\s+FW_AUDIO_FRAMES\s+(\d+)", re.M)
+
+
+def _frames_of(header: str) -> int:
+    """FW_AUDIO_FRAMES from a device header (decimal, which read_header skips)."""
+    with open(header, encoding="utf-8") as f:
+        m = _FRAMES.search(f.read())
+    return int(m.group(1)) if m else 64
+
+
+def _block(x: Sequence[float], n: int) -> List[float]:
+    x = list(x[:n])
+    return x + [0.0] * (n - len(x))
+
+
+def _stage_of(at: Union[str, int]) -> Tuple[str, int]:
+    """'master', a track ('track1'..'track8' as the M8 numbers them, or 0..7), or a send effect."""
+    if isinstance(at, int):
+        if not 0 <= at < 8:
+            raise SimError(f"track {at}: 0..7")
+        return "track", at
+    a = at.lower().replace(" ", "")
+    if a == "master":
+        return "master", 0
+    if a in FX_STAGES:
+        return a, 0
+    m = re.fullmatch(r"(?:track|t)([1-8])", a)
+    if m:
+        return "track", int(m.group(1)) - 1
+    raise SimError(f"--at {at!r}: master, track1..track8, mfx, delay or reverb")
+
+
+def _count_insns(code: bytes, addr: int) -> int:
+    """Instructions in a basic block: capstone's count if it is installed, else about one per 2.6 bytes."""
+    try:
+        from capstone import CS_ARCH_ARM, CS_MODE_MCLASS, CS_MODE_THUMB, Cs
+        return max(1, sum(1 for _ in Cs(CS_ARCH_ARM, CS_MODE_THUMB | CS_MODE_MCLASS).disasm_lite(code, addr)))
+    except ImportError:
+        return max(1, round(len(code) / 2.6))
+
+
 # ---- the harness ------------------------------------------------------------------------------------------------
 class LoadedMod:
     def __init__(self, name: str, info: dict, base: int, code_at: int, code_end: int, data_at: int, end: int):
@@ -232,6 +284,16 @@ class Sim:
         self.width, self.height = w, h
         self.pixels = bytearray(w * h * 2)                      # RGB565, what fw_rect drew
         self.rects = 0
+
+        # the audio graph (render, process) and cost (measure)
+        self.frames = _frames_of(os.path.join(cc.SDK_INCLUDE, self.t["header"]))
+        self.sends: Dict[int, Dict[str, float]] = {}
+        self.stock_fx: Dict[str, int] = {}                     # blocks a stock send effect would have run
+        self.blocks = 0
+        self._count_hook = None
+        self._insn_cache: Dict[Tuple[int, int], int] = {}
+        self._insns = 0
+        self._cost: Dict[int, List[int]] = {}
 
         self._area_next = self.t["area"][0]
         self._flash_next = self.fw.get("FW_MOD_FLASH", 0)
@@ -504,12 +566,18 @@ class Sim:
         event = int(event)
         info = EVENTS.get(Event(event)) if event in Event._value2member_map_ else None
         takeable = info.takeable if info else False
-        for _mod, fn in self.handlers(event):
-            self.calls[event] = self.calls.get(event, 0) + 1
-            r = self.call(fn, *args)
-            if takeable and r:
-                return r
-        return 0
+        hs = self.handlers(event)
+        start = self._insns
+        try:
+            for _mod, fn in hs:
+                self.calls[event] = self.calls.get(event, 0) + 1
+                r = self.call(fn, *args)
+                if takeable and r:
+                    return r
+            return 0
+        finally:
+            if self._count_hook is not None and hs:
+                self._cost.setdefault(event, []).append(self._insns - start)
 
     def _ptr(self, name: str) -> int:
         return self.fw.get(name, 0)
@@ -607,7 +675,11 @@ class Sim:
         return self.fire(Event.STOP)
 
     def tempo(self, bpm: float) -> int:
-        return self.fire(Event.TEMPO, float(bpm))
+        """ev_tempo; unless a handler takes it, the tempo is then stored where the firmware keeps it (fw_bpm)."""
+        taken = self.fire(Event.TEMPO, float(bpm))
+        if not taken and self.t.get("bpm"):
+            self.uc.mem_write(self.t["bpm"], struct.pack("<f", float(bpm)))
+        return taken
 
     def midi(self, packet: int) -> bool:
         """A USB MIDI packet from the host: ev_midi; if no mod takes it, it reaches the firmware (midi_in)."""
@@ -663,6 +735,179 @@ class Sim:
         taken = self.fire(Event.AUDIO_OUT, pl, pr, n)
         return taken, list(struct.unpack(f"<{n}f", self.uc.mem_read(pl, 4 * n))), \
             list(struct.unpack(f"<{n}f", self.uc.mem_read(pr, 4 * n)))
+
+    # ---- the audio graph ----------------------------------------------------------------------------------------
+    # One block as the firmware runs it (dl/audio.h): ev_render_in, ev_render_params (the clock), each track's
+    # ev_track_audio, the send effects' ev_fx_audio (MFX, delay, reverb), the master's ev_audio_out, ev_render_out.
+    # The firmware's own sound isn't there: the tracks play what a test gives them, the mixer sums them at their
+    # DRY level (1.0 unless set_send changes it) and their sends feed the effects' inputs, and a stock effect that
+    # isn't taken outputs silence (it isn't emulated). The master is that sum, plus what the test gives it.
+    def _audio_pair(self, slot: int) -> Tuple[int, int]:
+        base = AUDIO_BUFS + slot * 2 * 4 * 64
+        return base, base + 4 * 64
+
+    def _put_pair(self, slot: int, l: Sequence[float], r: Optional[Sequence[float]]) -> Tuple[int, int]:
+        n = self.frames
+        pl, pr = self._audio_pair(slot)
+        self.uc.mem_write(pl, struct.pack(f"<{n}f", *_block(l, n)))
+        if r is not None:
+            self.uc.mem_write(pr, struct.pack(f"<{n}f", *_block(r, n)))
+        return pl, pr
+
+    def _get(self, p: int) -> List[float]:
+        n = self.frames
+        return list(struct.unpack(f"<{n}f", self.uc.mem_read(p, 4 * n)))
+
+    def set_send(self, track: int, dry: Optional[float] = None, mfx: Optional[float] = None,
+                 delay: Optional[float] = None, reverb: Optional[float] = None) -> None:
+        """A track's levels in the harness's mixer (track 0..7): dry to the master, and its three sends."""
+        s = self.sends.setdefault(track, {"dry": 1.0, "mfx": 0.0, "delay": 0.0, "reverb": 0.0})
+        for k, v in (("dry", dry), ("mfx", mfx), ("delay", delay), ("reverb", reverb)):
+            if v is not None:
+                s[k] = float(v)
+
+    def render(self, master: Optional[Tuple[Sequence[float], Sequence[float]]] = None,
+               tracks: Optional[Dict[int, Tuple[Sequence[float], Sequence[float]]]] = None,
+               fx: Optional[Dict[str, Tuple[Sequence[float], Sequence[float]]]] = None) -> dict:
+        """One audio block (self.frames frames) through the graph. tracks: {track 0..7: (left, right)}, what each
+        track's voice rendered; fx: {"mfx" | "delay" | "reverb": (left, right)}, more input for an effect; master:
+        more for the master. Returns {"master": (l, r), "tracks": {t: (l, r)}, "fx_in": {stage: (l, r)},
+        "fx_out": {stage: (l, r)}, "taken": {"master": n, "mfx": n, ...}}: what the handlers left."""
+        n = self.frames
+        z = [0.0] * n
+        out: dict = {"tracks": {}, "fx_in": {}, "fx_out": {}, "taken": {}}
+        self.blocks += 1
+        self.fire(Event.RENDER_IN)
+        self.fire(Event.RENDER_PARAMS, self.t.get("clock", 0))
+        mix_l, mix_r = list(z), list(z)
+        bus = {k: ([0.0] * n, [0.0] * n, False) for k in FX_STAGES}
+        for t, (l, r) in sorted((tracks or {}).items()):
+            pl, pr = self._put_pair(t & 7, l, r)
+            self.fire(Event.TRACK_AUDIO, pl, pr, t)
+            tl, tr = self._get(pl), self._get(pr)
+            out["tracks"][t] = (tl, tr)
+            s = self.sends.get(t, {"dry": 1.0, "mfx": 0.0, "delay": 0.0, "reverb": 0.0})
+            for i in range(n):
+                mix_l[i] += tl[i] * s["dry"]
+                mix_r[i] += tr[i] * s["dry"]
+            for k in FX_STAGES:
+                g = s[k]
+                if g:
+                    bl, br, _ = bus[k]
+                    for i in range(n):
+                        if k == "delay":                          # the delay's input is mono
+                            bl[i] += (tl[i] + tr[i]) * 0.5 * g
+                        else:
+                            bl[i] += tl[i] * g
+                            br[i] += tr[i] * g
+                    bus[k] = (bl, br, True)
+        for k, (l, r) in (fx or {}).items():
+            if k not in FX_STAGES:
+                raise SimError(f"no send effect {k!r}: one of {', '.join(FX_STAGES)}")
+            bl, br, _ = bus[k]
+            bl = [a + b for a, b in zip(bl, _block(l, n))]
+            br = [a + b for a, b in zip(br, _block(r, n))]
+            bus[k] = (bl, br, True)
+        for k, stage in FX_STAGES.items():
+            bl, br, live = bus[k]
+            if not live:                                          # no send reaches it: no block, no event
+                continue
+            stereo = k != "delay"
+            pl, pr = self._put_pair(8 + stage, bl, br if stereo else None)
+            taken = self.fire(Event.FX_AUDIO, stage, pl, pr if stereo else 0)
+            il = self._get(pl)
+            ir = self._get(pr) if stereo else list(il)
+            out["fx_in"][k] = (il, ir)
+            out["taken"][k] = taken
+            if taken and stereo:                                  # its blocks are the effect's output
+                out["fx_out"][k] = (il, ir)
+                for i in range(n):
+                    mix_l[i] += il[i]
+                    mix_r[i] += ir[i]
+            else:
+                out["fx_out"][k] = (list(z), list(z))             # the stock effect: not emulated
+                self.stock_fx[k] = self.stock_fx.get(k, 0) + 1
+        if master is not None:
+            ml, mr = _block(master[0], n), _block(master[1], n)
+            mix_l = [a + b for a, b in zip(mix_l, ml)]
+            mix_r = [a + b for a, b in zip(mix_r, mr)]
+        pl, pr = self._put_pair(11, mix_l, mix_r)
+        out["taken"]["master"] = self.fire(Event.AUDIO_OUT, pl, pr, n)
+        out["master"] = (self._get(pl), self._get(pr))
+        self.fire(Event.RENDER_OUT)
+        return out
+
+    def process(self, left: Sequence[float], right: Optional[Sequence[float]] = None, at: Union[str, int] = "master",
+                tail: float = 0.0, tap: str = "master") -> Tuple[List[float], List[float]]:
+        """Run a whole signal through the graph, block by block: into the master ("master"), a track ("track1" ..
+        "track8", or 0..7) or a send effect ("mfx", "delay", "reverb"). tail: seconds of silence after it (an echo's
+        or a reverb's tail). Returns the master output, or with tap="stage" what the stage itself left (the track's
+        blocks; the effect's output). The last block is padded with silence and trimmed off again."""
+        right = list(left) if right is None else right
+        if len(right) != len(left):
+            raise SimError("left and right differ in length")
+        where = _stage_of(at)
+        n = self.frames
+        total = len(left) + int(round(tail * 44100))
+        out_l: List[float] = []
+        out_r: List[float] = []
+        for start in range(0, total, n):
+            bl, br = left[start:start + n], right[start:start + n]
+            if len(bl) < n:
+                bl = list(bl) + [0.0] * (n - len(bl))
+                br = list(br) + [0.0] * (n - len(br))
+            if where[0] == "master":
+                res = self.render(master=(bl, br))
+            elif where[0] == "track":
+                res = self.render(tracks={where[1]: (bl, br)})
+            else:
+                res = self.render(fx={where[0]: (bl, br)})
+            if tap == "master":
+                ol, orr = res["master"]
+            elif where[0] == "track":
+                ol, orr = res["tracks"][where[1]]
+            elif where[0] == "master":
+                ol, orr = res["master"]
+            else:
+                ol, orr = res["fx_out"][where[0]] if res["taken"].get(where[0]) else res["fx_in"][where[0]]
+            out_l += ol
+            out_r += orr
+        return out_l[:total], out_r[:total]
+
+    # ---- cost -----------------------------------------------------------------------------------------------------
+    def measure(self, on: bool = True) -> None:
+        """Count the instructions each event's handlers run (cost(), the CLI's --cost). Slows the harness down."""
+        if on and self._count_hook is None:
+            self._count_hook = self.uc.hook_add(_uc.UC_HOOK_BLOCK, self._on_block)
+        elif not on and self._count_hook is not None:
+            self.uc.hook_del(self._count_hook)
+            self._count_hook = None
+
+    def _on_block(self, uc, addr, size, _data) -> None:
+        k = (addr, size)
+        c = self._insn_cache.get(k)
+        if c is None:
+            c = _count_insns(bytes(uc.mem_read(addr, size)), addr)
+            self._insn_cache[k] = c
+        self._insns += c
+
+    def cost(self) -> Dict[str, dict]:
+        """Per audio event: the handlers' instructions per block (mean and worst), and a rough share of the block at
+        about one instruction a cycle at 756 MHz (ITCM code; a mod running from flash is slower). Needs measure()."""
+        block_s = self.frames / 44100.0
+        out = {}
+        names = {int(e): EVENTS[e].name if e in EVENTS else e.name.lower() for e in Event}
+        for ev, samples in sorted(self._cost.items()):
+            if not samples:
+                continue
+            mean = sum(samples) / len(samples)
+            worst = max(samples)
+            out[names.get(ev, hex(ev))] = {
+                "calls": len(samples), "mean": mean, "worst": worst,
+                "us": mean / CPU_HZ * 1e6, "worst_us": worst / CPU_HZ * 1e6,
+                "share": mean / (CPU_HZ * block_s),
+            }
+        return out
 
     def set_setting(self, label: str, value: int) -> None:
         """Change a mod's setting as the Mod Menu does: the byte, then changed()."""
@@ -944,6 +1189,40 @@ def _build(folder: str, target: str) -> Tuple[str, bytes]:
     return os.path.basename(os.path.normpath(folder)) + ".m8x", blob
 
 
+def _run_audio(sim: "Sim", args) -> None:
+    from dirtyloader import audio as au
+    for kv in args.set:
+        label, _, v = kv.partition("=")
+        sim.set_setting(label.strip(), int(v, 0))
+    for kv in args.send:
+        m = re.fullmatch(r"\s*([1-8])\s*:\s*(dry|mfx|delay|reverb)\s*=\s*([-+0-9.eE]+)\s*", kv)
+        if not m:
+            raise SimError(f"--send {kv!r}: TRACK:STAGE=LEVEL, as in 1:reverb=0.5")
+        sim.set_send(int(m.group(1)) - 1, **{m.group(2): float(m.group(3))})
+    if args.tempo:
+        sim.tempo(args.tempo)
+    try:
+        left, right = au.source(args.audio, args.seconds)
+    except au.AudioError as e:
+        raise SimError(str(e)) from None
+    if args.cost:
+        sim.measure()
+    out_l, out_r = sim.process(left, right, at=args.at, tail=args.tail)
+    print(f"audio: {len(left)} frames in at {args.at}, {sim.frames}-frame blocks, {sim.blocks} blocks")
+    print("  in:  " + au.summary(left, right))
+    print("  out: " + au.summary(out_l, out_r))
+    if sim.stock_fx:
+        print("  stock effects not emulated (their output is silence): " + ", ".join(sorted(sim.stock_fx)))
+    if args.cost:
+        block_us = sim.frames / 44100 * 1e6
+        for name, c in sim.cost().items():
+            print(f"  cost {name}: {c['mean']:.0f} instructions a block (worst {c['worst']}), about "
+                  f"{c['us']:.1f} us of {block_us:.0f} ({100 * c['share']:.1f}%)")
+    if args.out:
+        au.write_wav(args.out, out_l, out_r, bits=args.bits)
+        print(f"  wrote {args.out}")
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     import argparse
     ap = argparse.ArgumentParser(prog="python -m dirtyloader.sim",
@@ -958,6 +1237,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--png", help="write the screen to this PNG")
     ap.add_argument("--scale", type=int, default=2)
     ap.add_argument("--quiet", "-q", action="store_true", help="don't print the screen's text")
+    au = ap.add_argument_group("audio", "run a sound through the audio graph after the boot (docs/AUDIO-SDK.md)")
+    au.add_argument("--audio", metavar="IN", help="a WAV file (44.1 kHz) or a test signal: sine:440, sine:1000:-6, "
+                                                  "square:110, sweep:20:20000, noise:-12, impulse, silence")
+    au.add_argument("--at", default="master", help="where it goes in: master (default), track1..track8, mfx, "
+                                                   "delay or reverb")
+    au.add_argument("--seconds", type=float, default=1.0, help="a test signal's length (default 1)")
+    au.add_argument("--tail", type=float, default=0.0, help="seconds of silence after it, for echoes and reverbs")
+    au.add_argument("--out", metavar="OUT.wav", help="write the master output to this WAV")
+    au.add_argument("--bits", type=int, choices=(16, 24, 32), default=32, help="OUT.wav's format (32: float)")
+    au.add_argument("--tempo", type=float, help="set the tempo first (ev_tempo)")
+    au.add_argument("--set", action="append", default=[], metavar="LABEL=VALUE",
+                    help="change one of a mod's settings first (a number), as the settings page would")
+    au.add_argument("--send", action="append", default=[], metavar="TRACK:STAGE=LEVEL",
+                    help="a track's level into the harness's mixer: 1:reverb=0.5, 1:dry=0")
+    au.add_argument("--cost", action="store_true", help="count the instructions the audio handlers run")
     args = ap.parse_args(argv)
     try:
         if not available():
@@ -987,6 +1281,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         sim.keys(args.keys)
         for _ in range(args.frames):
             sim.frame()
+        if args.audio:
+            _run_audio(sim, args)
         names = {int(e): e.name.lower() for e in Event}
         print("events: " + ", ".join(f"ev_{names.get(e, hex(e))} x{n}" for e, n in sorted(sim.calls.items())))
         if sim.pages:

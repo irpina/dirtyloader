@@ -47,6 +47,7 @@ sim.screenshot("hello.png")
 | `key("SHIFT+UP")`, `keys("UP,DOWN")` | a chord: `ev_key` first, then the open page, OPT closes it; returns whether something took it |
 | `open_page(id)`, `page`, `pages` | the pages mods added with `page_add` |
 | `play()`, `stop()`, `tempo(bpm)`, `midi(packet)`, `audio_out(l, r)` | raise those events with the arguments core passes |
+| `render(...)`, `process(left, right, at=...)`, `measure()`, `cost()` | the audio graph: a block, or a whole signal, through every audio stage ([AUDIO-SDK.md](AUDIO-SDK.md#5-checking-it-on-the-computer)) |
 | `song_save(path)`, `song_load(path)` | the song events, and each mod's `song_data` saved and put back (`loaded(n)`) |
 | `settings`, `setting(label)`, `set_setting(label, v)`, `saved_settings` | the Mod Menu; `saved_settings` is `settings.txt` |
 | `files`, `midi_out`, `midi_in`, `dests`, `inst_ops`, `restarts` | what the mod did through core's API |
@@ -74,8 +75,11 @@ E8, E9) are `SimError`s.
 - **Peripherals** read and write as plain memory. The DWT cycle counter counts up as it's read.
 - **Double precision.** Unicorn's Cortex-M7 has single-precision floating point only, so a `double` (a `.f64`
   instruction) stops the handler with a fault that says so. Use `float`; the shop's mods don't use doubles.
-- **Not there:** the firmware itself (the sequencer, audio, the stock screens), the audio-thread timing, touch,
-  Model:01.
+- **Audio**: `--audio IN.wav` (or a test signal) runs the mods' audio handlers in the firmware's block order and
+  `--out` writes the master; the tracks and sends carry only what a test puts in, and the stock effects aren't
+  emulated ([AUDIO-SDK.md](AUDIO-SDK.md)).
+- **Not there:** the firmware itself (the sequencer, the instruments and effects, the stock screens), the
+  audio-thread timing, touch, Model:01.
 
 ## Faults
 
