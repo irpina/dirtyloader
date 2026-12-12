@@ -16,7 +16,9 @@ python -m dirtyloader.unit restart
 python -m dirtyloader.unit status                             # loaded? hooks? a crash?
 ```
 
-`python -m dirtyloader.cc info <file.m8x>` checks a file as core will. `python -m dirtyloader.m8screen shot.png`
+`python -m dirtyloader.sim build/mods/m8-headless/<id>.m8x --page <id> --keys UP --png shot.png` runs it on the
+computer first, without an M8 ([docs/SIM.md](docs/SIM.md)). `python -m dirtyloader.cc info <file.m8x>` checks a
+file as core will. `python -m dirtyloader.m8screen shot.png`
 screenshots the M8 (`--keys` presses keys first). Events and prototypes: [docs/CORE-EVENTS.md](docs/CORE-EVENTS.md);
 the API: `dirtyloader/sdk/include/dl/core.h`.
 
@@ -28,6 +30,7 @@ the API: `dirtyloader/sdk/include/dl/core.h`.
 | `dirtyloader/sdk/include/` | the mod SDK: `dl/mod.h`, `dl/core.h`, `dl/pixui.h`, and each firmware's `fw.h` |
 | `dirtyloader/cc.py` | the C build (`build_m8x`, the `build` / `info` / `targets` command) |
 | `dirtyloader/unit.py`, `serialport.py`, `m8screen.py` | USB: transfer, status, screenshots |
+| `dirtyloader/sim.py` | the PC harness: mods in Unicorn with core's API faked (`tests/test_sim.py`) |
 | `site/shop/` | the mod shop (Pages); `make_shop.py` builds the mods' `.m8x` and `catalog.json`, `make_firmware.py` the firmware patches |
 | `examples/` | the mods; `mods/core/` the older `.m8mod` core |
 | `tests/` | `python -m unittest discover -s tests -p "test_*.py"`, `node tests/test_shop.mjs`, `node tests/test_firmware.mjs` |

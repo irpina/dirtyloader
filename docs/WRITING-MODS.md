@@ -287,6 +287,10 @@ Dirtywave's own firmware back.
 runs (`Unit().peek(address, n)` in Python; your variables' addresses are your mod's load address in `status` plus
 their offset in the image). Your own page is usually quicker: draw the numbers you want to watch.
 
+**Without an M8:** `python -m dirtyloader.sim build/mods/m8-headless/<id>.m8x --page <id> --keys UP,DOWN --png
+shot.png` runs the mod on the computer (Unicorn, with core's API faked), prints its screen and names the offset of a
+fault. It needs `pip install unicorn` and no Dirtywave file; [SIM.md](SIM.md) says what it fakes and what it can't.
+
 **Tests:** `python -m unittest discover -s tests -p "test_*.py"` (no firmware or compiler needed), and
 `node tests/test_shop.mjs` for the shop. Both run in CI.
 

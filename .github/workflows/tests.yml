@@ -25,6 +25,14 @@ jobs:
       - name: Install keystone + capstone (assembler and switch-census tests)
         run: pip install keystone-engine==0.9.2 capstone==5.0.7
 
+      # The PC harness (dirtyloader.sim, tests/test_sim.py) runs the shop's built mods in Unicorn; with the Arm
+      # compiler it also builds examples/hello from source and runs it on each firmware.
+      - name: Install Unicorn and arm-none-eabi-gcc (the PC harness)
+        run: |
+          pip install unicorn==2.1.1
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-none-eabi
+
       - name: Firmware-free test suite
         run: python -m unittest discover -s tests -p "test_*.py" -v
 

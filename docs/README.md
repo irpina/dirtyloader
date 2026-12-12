@@ -15,6 +15,7 @@
   firmware.
 - [LOADER.md](LOADER.md): how core loads mods from the SD card, the `.m8x` format, the core API, the crash guard,
   the MODS page, MOD LOADER and Mod Menu, USB transfer.
+- [SIM.md](SIM.md): running a built mod on the computer, without an M8: its screen, keys, events and faults.
 - [MOD-DESTS.md](MOD-DESTS.md): adding modulation destinations (LFO targets).
 - Mods with their own write-ups: [CHAOS-CONTROL.md](CHAOS-CONTROL.md) (an X/Y effects pad: audio, touch, drawing
   on the Model:02), [PERF-MON.md](PERF-MON.md) (measuring audio and UI load).
