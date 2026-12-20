@@ -190,10 +190,12 @@ class Faults(unittest.TestCase):
         with self.assertRaisesRegex(sim.SimFault, "didn't return"):
             s.tick()
 
-    def test_double_precision_is_reported(self):
-        s = self.run_tick(DOUBLE)
-        with self.assertRaisesRegex(sim.SimFault, "double precision"):
-            s.tick()
+    def test_double_precision_runs(self):
+        if not sim.sim_f64.available():
+            self.skipTest("needs Capstone")
+        s = self.run_tick(DOUBLE)                         # Unicorn can't; the harness runs it (sim_f64)
+        s.tick()
+        self.assertEqual(s.doubles, 1)
 
     def test_a_firmware_routine_the_harness_doesnt_fake(self):
         fw = sim.read_header(os.path.join(cc.SDK_INCLUDE, "m8-headless", "fw.h"))
@@ -226,6 +228,8 @@ class Hello(unittest.TestCase):
 
     def test_hello(self):
         for target in sim.TARGETS:
+            if target == "m8-model01":                    # tick-only there (tests/test_sim_gaps.py)
+                continue
             with self.subTest(target=target):
                 blob, _info = cc.build_target(cc._sources([os.path.join(ROOT, "examples", "hello")]), target)
                 s = sim.Sim(target)

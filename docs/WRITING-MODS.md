@@ -223,7 +223,8 @@ files into `build/mods/<target>/`. If a Model:01 build is skipped, the
 CLI prints the reason and keeps the other outputs. Requesting
 `--target m8-model01` explicitly makes that failure an error. The
 Model:01 target accepts BOOT, TICK, KEY, TOUCH, TRACK_AUDIO, and
-AUDIO_OUT subscriptions.
+AUDIO_OUT subscriptions. `python -m dirtyloader.sim build/mods/m8-model01/<id>.m8x`
+runs such a build on the computer, with the same hooks ([SIM.md](SIM.md)).
 
 ## 8. Memory, and where your code runs
 
