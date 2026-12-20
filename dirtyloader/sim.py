@@ -30,8 +30,10 @@ instructions the handlers run. The firmware's own sound isn't emulated: the trac
 
     python -m dirtyloader.sim examples/master-filter --set FILTER=1 --audio sweep:20:20000 --out filtered.wav
 
-Unicorn's Cortex-M7 has single-precision floating point only: a double-precision instruction stops the handler
-with a fault that says so. Code built with -mfpu=fpv5-d16 uses those only where the C uses double.
+Unicorn's Cortex-M7 has single-precision floating point only: each double-precision instruction stops it, and the
+harness runs that instruction in Python (dirtyloader.sim_f64) and carries on. touch(), lift() and touches() drive the
+touch screen (ev_touch) on the Model:02 and Model:01. Model:01 6.6.4A is a target too, with only the hooks its own
+core offers.
 """
 from __future__ import annotations
 
@@ -42,7 +44,7 @@ import sys
 import zlib
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
-from dirtyloader import cc
+from dirtyloader import cc, sim_f64
 from dirtyloader.core.abi import EVENTS, Event
 
 try:
@@ -84,6 +86,13 @@ TARGETS = {
     "m8-model02-664": {"fw": 0x02060604, "header": "m8-model02-6.6.4A/fw.h", "core_ram": 0x2BFB0,
                        "area": (0x2D148, 0x2F980), "screen": (480, 320), "clock": 0x2000CB38,
                        "bpm": 0x2000CB68},
+    # Model:01 6.6.4A runs a separate, smaller core (a port outside this repo) that offers only the hooks in
+    # cc.TARGETS["m8-model01"]["events"]. Its loader isn't in this repo, so core_ram and the mods area are assumed:
+    # core_ram is DL_CORE_PTR - 0x208 and the area starts 0x1198 after it and ends at 0x2F980, as on the Model:02
+    # 6.6.4A. Its fw.h gives no tempo or clock, and no fw_rect (the screen is text only).
+    "m8-model01": {"fw": 0x01060604, "header": "m8-model01-6.6.4A/fw.h", "core_ram": 0x2B2A0,
+                   "area": (0x2C438, 0x2F980), "screen": (320, 240),
+                   "events": tuple(cc.TARGETS["m8-model01"]["events"])},
 }
 TARGET_OF_FW = {t["fw"]: name for name, t in TARGETS.items()}
 
@@ -279,6 +288,8 @@ class Sim:
         self._scratch = SCRATCH[0]
         self._pending: List[Callable[[], None]] = []
         self._cycles = 0
+        self.doubles = 0                                        # double-precision instructions run in Python
+        self._touch_from: Optional[Tuple[float, float]] = None   # where the finger came down
 
         w, h = self.t["screen"]
         self.width, self.height = w, h
@@ -340,6 +351,13 @@ class Sim:
             raise SimError(f"{name}: a mod with id {info['id']!r} is loaded already (E8)")
         if len(self.mods) >= MAX_MODS:
             raise SimError(f"{name}: too many mods (E10)")
+        offered = self.t.get("events")
+        if offered:                                              # Model:01: its core hooks only these
+            missing = sorted({sub["event"] for sub in info["subscribe"]} - set(offered))
+            if missing:
+                names = {int(e): e.name.lower() for e in Event}
+                hooks = ", ".join("ev_" + names.get(ev, hex(ev)) for ev in missing)
+                raise SimError(f"{name}: the {self.target} core doesn't provide {hooks} (cc build refuses it too)")
         hs, image, bss, data = info["header"], info["image"], info["bss"], info["data"]
         img = bytearray(blob[hs:hs + image])
         rel = info["relocations"]
@@ -375,6 +393,7 @@ class Sim:
         _mag, _abi, nsubs, _id, _ver, _title, psubs, _fw = struct.unpack("<IHHIIIII", hdr)
         if len(self.hooks) + nsubs > SLOTS:
             raise SimError(f"{name}: core's hook table is full (E9)")
+
         for i in range(nsubs):
             ev, order, fn = struct.unpack("<HHI", self.uc.mem_read(psubs + 8 * i, 8))
             if ev == 0x00F0:                                     # DL_INFO: not a hook
@@ -384,6 +403,11 @@ class Sim:
         for ev, idx in self._hooks_by_event.items():
             idx.sort(key=lambda i: (self.hooks[i][0], self.hooks[i][2], self.hooks[i][1]))
         self.mods.append(mod)
+        # double precision: Unicorn's Cortex-M7 has none, and it refuses some .f64 instructions but not all of them
+        # the same way, so each one in the mod's code runs in Python before Unicorn gets to it
+        code = bytes(self.uc.mem_read(mod.code_at, mod.code_end - mod.code_at))
+        for a in sim_f64.scan(code, mod.code_at):
+            self.uc.hook_add(_uc.UC_HOOK_CODE, self._on_double, begin=a, end=a)
         return mod
 
     # ---- the machine --------------------------------------------------------------------------------------------
@@ -500,21 +524,45 @@ class Sim:
         uc.reg_write(_arm.UC_ARM_REG_LR, RET | 1)
         self._error = self._fault = None
         self._in_call = True
+        limit = budget or self.budget
+        start, left = fn | 1, limit
+        counter = None
         try:
-            uc.emu_start(fn | 1, RET, count=budget or self.budget)
-        except _uc.UcError as e:
-            pc = uc.reg_read(_arm.UC_ARM_REG_PC)
-            if self._fault:
-                kind, addr, fpc = self._fault
-                hint = " (address 0's page: a null pointer?)" if addr < NULL_GUARD else ""
-                raise SimFault(f"{kind} of unmapped memory at 0x{addr:08X}{hint}, at {self.where(fpc)}",
-                               fpc, self.where(fpc)) from None
-            if e.errno == _uc.UC_ERR_INSN_INVALID:
-                raise SimFault(f"an instruction the emulated CPU doesn't run, at {self.where(pc)}: "
-                               f"{self._disasm(pc)}", pc, self.where(pc)) from None
-            raise SimFault(f"{e} at {self.where(pc)}", pc, self.where(pc)) from None
+            while True:
+                try:
+                    uc.emu_start(start, RET, count=left)
+                    break
+                except _uc.UcError as e:
+                    pc = uc.reg_read(_arm.UC_ARM_REG_PC)
+                    if self._fault:
+                        kind, addr, fpc = self._fault
+                        hint = " (address 0's page: a null pointer?)" if addr < NULL_GUARD else ""
+                        raise SimFault(f"{kind} of unmapped memory at 0x{addr:08X}{hint}, at {self.where(fpc)}",
+                                       fpc, self.where(fpc)) from None
+                    if e.errno != _uc.UC_ERR_INSN_INVALID:
+                        raise SimFault(f"{e} at {self.where(pc)}", pc, self.where(pc)) from None
+                    size = self._double(pc)                # a double-precision instruction: run it in Python
+                    if size is None:
+                        raise SimFault(f"an instruction the emulated CPU doesn't run, at {self.where(pc)}: "
+                                       f"{self._disasm(pc)}", pc, self.where(pc)) from None
+                    # the budget counts on across restarts: the first double turns on a block counter
+                    if counter is None:
+                        counter = [0]
+                        hook = uc.hook_add(_uc.UC_HOOK_BLOCK, self._count_block, counter)
+                        counter.append(hook)
+                    counter[0] += 1
+                    self.doubles += 1
+                    if self._count_hook is not None:
+                        self._insns += 1
+                    left = limit - counter[0]
+                    if left <= 0:
+                        uc.reg_write(_arm.UC_ARM_REG_PC, (pc + size) | 1)
+                        break
+                    start = (pc + size) | 1
         finally:
             self._in_call = False
+            if counter is not None:
+                uc.hook_del(counter[1])
         if self._error:
             raise self._error
         pc = uc.reg_read(_arm.UC_ARM_REG_PC)
@@ -524,6 +572,57 @@ class Sim:
         r0 = uc.reg_read(_arm.UC_ARM_REG_R0)
         self._run_pending()
         return r0
+
+    def call_double(self, fn: int, *args: Union[int, float]) -> float:
+        """call() for a function that takes and returns doubles: float arguments go in d0-d7 (ints in r0-r3), the
+        result comes from d0. The harness runs the double-precision instructions (dirtyloader.sim_f64)."""
+        ints = [a for a in args if not isinstance(a, float)]
+        dbl = [a for a in args if isinstance(a, float)]
+        if len(dbl) > 8:
+            raise SimError("call_double: at most 8 double arguments (d0-d7)")
+        for i, v in enumerate(dbl):
+            lo, hi = struct.unpack("<II", struct.pack("<d", v))
+            self.uc.reg_write(getattr(_arm, f"UC_ARM_REG_S{2 * i}"), lo)
+            self.uc.reg_write(getattr(_arm, f"UC_ARM_REG_S{2 * i + 1}"), hi)
+        self.call(fn, *ints)
+        lo = self.uc.reg_read(_arm.UC_ARM_REG_S0) & 0xFFFFFFFF
+        hi = self.uc.reg_read(_arm.UC_ARM_REG_S1) & 0xFFFFFFFF
+        return struct.unpack("<d", struct.pack("<II", lo, hi))[0]
+
+    def _double(self, pc: int) -> Optional[int]:
+        """Run the double-precision instruction at pc (dirtyloader.sim_f64): its size, or None if it isn't one."""
+        if not sim_f64.available():
+            return None
+        try:
+            return sim_f64.step(self.uc, pc)
+        except sim_f64.Unsupported as e:
+            raise SimFault(f"a double-precision instruction the harness doesn't run, at {self.where(pc)}: {e}",
+                           pc, self.where(pc)) from None
+
+    def _on_double(self, uc, addr, size, _data) -> None:
+        if self._error:
+            return
+        try:
+            n = sim_f64.step(uc, addr)
+        except sim_f64.Unsupported as e:
+            self._error = SimFault(f"a double-precision instruction the harness doesn't run, at {self.where(addr)}: "
+                                   f"{e}", addr, self.where(addr))
+            uc.emu_stop()
+            return
+        if n is None:
+            return
+        self.doubles += 1
+        if self._count_hook is not None:
+            self._insns += 1
+        uc.reg_write(_arm.UC_ARM_REG_PC, (addr + n) | 1)
+
+    def _count_block(self, uc, addr, size, counter) -> None:
+        k = (addr, size)
+        c = self._insn_cache.get(k)
+        if c is None:
+            c = _count_insns(bytes(uc.mem_read(addr, size)), addr)
+            self._insn_cache[k] = c
+        counter[0] += c
 
     def call_float(self, fn: int, *args: Union[int, float]) -> float:
         """call() for a function that returns a float (in s0)."""
@@ -603,8 +702,11 @@ class Sim:
             self.fire(Event.TICK)
 
     def frame(self, ms: int = 16, ticks: int = 1) -> None:
-        """One UI frame: fw_millis on by ms, ev_tick, ev_draw, then the open page draws."""
+        """One UI frame: fw_millis on by ms, the touch poll (ev_touch, where there's a touch screen), ev_tick,
+        ev_draw, then the open page draws."""
         self.millis = self.millis + ms
+        if self.has_touch:
+            self.fire(Event.TOUCH, self.fw["fw_touch"])
         self.tick(ticks)
         self.fire(Event.DRAW, self._ptr("fw_ui"))
         self._draw_page()
@@ -636,6 +738,75 @@ class Sim:
             specs = [s for s in specs.split(",") if s.strip()]
         for s in specs:
             self.key(s)
+            self.frame(frame_ms)
+
+    # ---- the touch screen ---------------------------------------------------------------------------------------
+    # The touch object at fw_touch, as the stock poll leaves it: x (+0x40) from the left and y (+0x44) from the
+    # BOTTOM, both 0..1; +0x30 / +0x34 the movement since the finger came down; +0x58 the time it came down (never 0)
+    # while it's down, and 0 once it lifts, with x, y and the movement. ev_touch gets it once a frame and on each
+    # touch() and lift(); a handler that returns nonzero takes the frame (no stock view would see it).
+    @property
+    def has_touch(self) -> bool:
+        """Does this firmware's fw.h give a touch object (the Model:02 and Model:01; not the headless)?"""
+        return "fw_touch" in self.fw
+
+    def _touch_obj(self) -> int:
+        if not self.has_touch:
+            raise SimError(f"{self.target} has no touch screen (its fw.h gives no fw_touch)")
+        return self.fw["fw_touch"]
+
+    def touch(self, x: float, y: float) -> bool:
+        """A finger down at (x, y), or moved there: x from the left, y from the bottom, 0..1 (the firmware's
+        calibration). Runs ev_touch once; returns whether a mod took it."""
+        o = self._touch_obj()
+        x, y = float(x), float(y)
+        if not 0.0 <= x <= 1.0 or not 0.0 <= y <= 1.0:
+            raise SimError(f"touch at ({x}, {y}): x and y are 0..1")
+        if not self._touch_from:
+            self._touch_from = (x, y)
+            self.uc.mem_write(o + 0x58, struct.pack("<I", max(1, self.millis)))
+        fx, fy = self._touch_from
+        self.uc.mem_write(o + 0x30, struct.pack("<ff", x - fx, y - fy))
+        self.uc.mem_write(o + 0x40, struct.pack("<ff", x, y))
+        return bool(self.fire(Event.TOUCH, o))
+
+    def lift(self) -> bool:
+        """The finger lifts: the touch object reads 0 (start time, x, y, movement). Runs ev_touch once."""
+        o = self._touch_obj()
+        self._touch_from = None
+        self.uc.mem_write(o + 0x30, bytes(8))
+        self.uc.mem_write(o + 0x40, bytes(8))
+        self.uc.mem_write(o + 0x58, bytes(4))
+        return bool(self.fire(Event.TOUCH, o))
+
+    @property
+    def touching(self) -> Optional[Tuple[float, float]]:
+        """Where the finger is (x, y), or None."""
+        if not self.has_touch or not self._touch_from:
+            return None
+        return struct.unpack("<ff", self.uc.mem_read(self.fw["fw_touch"] + 0x40, 8))
+
+    def touches(self, spec: Union[str, Iterable], frame_ms: int = 16) -> None:
+        """Touches with a frame after each: '0.5:0.5,0.6:0.5,up' (x:y from the bottom-left, 'up' lifts), or a list
+        of (x, y) and None. Several in a row are a drag."""
+        if isinstance(spec, str):
+            items: List[Optional[Tuple[float, float]]] = []
+            for part in (p.strip() for p in spec.split(",")):
+                if not part:
+                    continue
+                if part.lower() == "up":
+                    items.append(None)
+                    continue
+                m = re.fullmatch(r"([-+0-9.eE]+)\s*:\s*([-+0-9.eE]+)", part)
+                if not m:
+                    raise SimError(f"--touch {part!r}: X:Y (0..1, y from the bottom) or up")
+                items.append((float(m.group(1)), float(m.group(2))))
+            spec = items
+        for item in spec:
+            if item is None:
+                self.lift()
+            else:
+                self.touch(*item)
             self.frame(frame_ms)
 
     def open_page(self, mod_or_title: str) -> None:
@@ -1233,6 +1404,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                                                   "m8-headless)")
     ap.add_argument("--page", help="open this mod's page (its id or title) after the boot")
     ap.add_argument("--keys", default="", help="key chords to press, a frame after each: UP,UP,SHIFT+LEFT")
+    ap.add_argument("--touch", default="", help="touches, a frame after each (Model:02 and Model:01): "
+                                                "0.5:0.5,0.6:0.5,up (x:y, 0..1, y from the bottom; up lifts)")
     ap.add_argument("--frames", type=int, default=2, help="frames to run at the end (default 2)")
     ap.add_argument("--png", help="write the screen to this PNG")
     ap.add_argument("--scale", type=int, default=2)
@@ -1279,6 +1452,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             sim.open_page(args.page)
             sim.frame()
         sim.keys(args.keys)
+        if args.touch:
+            sim.touches(args.touch)
         for _ in range(args.frames):
             sim.frame()
         if args.audio:
@@ -1293,6 +1468,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"setting {s['label']} = {name}")
         if sim.midi_out:
             print("midi out: " + " ".join(f"{p:08X}" for p in sim.midi_out))
+        if sim.doubles:
+            print(f"double precision: {sim.doubles} instructions run by the harness (dirtyloader.sim_f64)")
         if not args.quiet:
             lines = sim.text()
             while lines and not lines[-1].strip():
